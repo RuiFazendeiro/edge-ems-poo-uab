@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import sys
 import unittest
@@ -14,13 +15,15 @@ from edge_ems import (
     CarregadorPlugAndPlay,
     ConsolaDiagnosticoRich,
     DespachoEquitativo,
+    DespachoPrioridadeSoC,
     ExportavelJSONMixin,
     GatewayEdgeEMS,
     PostoEVSEIndustrialVIP,
     PostoEVSEModbus,
+    PostoEVSEMonitorizado,
     PostoEVSEPadrao,
     ReservaVIPMixin,
-    TelemetriaEVSE,
+    VeiculoEletrico,
 )
 
 
@@ -101,6 +104,56 @@ class TestEdgeEMSCompleto(unittest.TestCase):
 
         for termo in ("Monitor Edge-EMS", "P01", "SOLAR_PAUSE", "P02_VIP", "CHARGING", "6.0", "READ_ONLY"):
             self.assertIn(termo, saida)
+
+    def test_veiculo_eletrico_recarregar_limites_e_capacidade_zero(self):
+        ev = VeiculoEletrico("EV-01", capacidade_kwh=50.0, soc=80.0)
+        ev.recarregar(5.0)
+        self.assertAlmostEqual(ev.soc, 90.0)
+        ev.recarregar(999.0)
+        self.assertAlmostEqual(ev.soc, 100.0)
+        ev.recarregar(-10.0)
+        self.assertAlmostEqual(ev.soc, 100.0)
+
+        ev_invalido = VeiculoEletrico("EV-00", capacidade_kwh=0.0, soc=50.0)
+        ev_invalido.recarregar(10.0)
+        self.assertEqual(ev_invalido.soc, 50.0)
+
+    def test_despacho_prioridade_soc_distribui_70_30(self):
+        estrategia = DespachoPrioridadeSoC()
+        postos = [
+            PostoEVSEPadrao("P1", soc=60.0),
+            PostoEVSEPadrao("P2", soc=20.0),
+            PostoEVSEPadrao("P3", soc=50.0),
+        ]
+        aloc = estrategia.distribuir_corrente(20.0, postos)
+        self.assertAlmostEqual(aloc["P2"], 14.0)
+        self.assertAlmostEqual(aloc["P1"], 3.0)
+        self.assertAlmostEqual(aloc["P3"], 3.0)
+
+    def test_posto_monitorizado_auditoria_e_exportacao_json(self):
+        posto = PostoEVSEMonitorizado("P_MON", soc=35.0)
+        self.assertEqual(posto.aplicar_consigna(10.0), "CHARGING")
+        self.assertEqual(len(posto.historico), 1)
+        self.assertEqual(posto.historico[0], {"pedido_a": 10.0, "corrente_a": 10.0, "estado": "CHARGING"})
+        dados = json.loads(posto.para_json())
+        self.assertEqual(dados, {"corrente_a": 10.0, "id_posto": "P_MON", "soc": 35.0})
+
+    def test_gateway_troca_estrategia_em_runtime(self):
+        gw = GatewayEdgeEMS(limite_a=40.0, consumo_a=10.0, solar_a=12.0, estrategia=DespachoEquitativo())
+        p1 = PostoEVSEPadrao("P1", soc=80.0)
+        p2 = PostoEVSEPadrao("P2", soc=20.0)
+        gw.registar_posto(p1)
+        gw.registar_posto(p2)
+
+        gw.executar_despacho()
+        self.assertAlmostEqual(p1.corrente_a, 6.0)
+        self.assertAlmostEqual(p2.corrente_a, 6.0)
+
+        gw.definir_estrategia(DespachoPrioridadeSoC())
+        gw.executar_despacho()
+        self.assertEqual(p1.estado, "SOLAR_PAUSE")
+        self.assertAlmostEqual(p1.corrente_a, 0.0)
+        self.assertAlmostEqual(p2.corrente_a, 8.4)
 
 
 if __name__ == "__main__":
